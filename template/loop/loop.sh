@@ -142,7 +142,7 @@ run_tester() {
     local task_id="$1"
     log "Tester gate (subagent $TESTER_AGENT): $task_id"
     "$OPENCODE_BIN" run --agent "$TESTER_AGENT" --auto \
-        "Map the acceptance criteria of task $task_id from PRD $PRD_FILE to the project's tests \
+        "Map the acceptance criteria of task $task_id from PRD $PRD_FILE to the project's tests (judge only this task; files of later tasks are out of scope) \
 and to the result of '$VERIFY_CMD' saved in $CHECKS_LOG. Do not rerun the full verification if the logs are up to date. \
 At the end of your answer, give exactly one line: VERDICT: PASS or VERDICT: FAIL."
 }
@@ -151,7 +151,7 @@ run_review() {
     local task_id="$1"
     log "Review gate (subagent $REVIEWER_AGENT): $task_id"
     "$OPENCODE_BIN" run --agent "$REVIEWER_AGENT" --auto \
-        "Review task $task_id from PRD $PRD_FILE according to the project rules (${RULES:-none beyond the task}). \
+        "Review task $task_id from PRD $PRD_FILE according to the project rules (${RULES:-none beyond the task}). Judge only this task: files belonging to later tasks are out of scope and must not cause NEEDS CHANGES. \
 First check compliance with the architecture rules. Then score 1–5 on 5 dimensions \
 (correctness 30%, performance 20%, security 20%, maintainability 20%, best practices 10%). \
 APPROVED only if all architecture points are met, the weighted average is ≥ 4.0 and no dimension is < 3. \
@@ -203,7 +203,7 @@ escalate() {
 **Project:** $PROJECT_NAME
 **Task:** $task_id — $(task_title "$task_id")
 **Gate:** $gate
-**Retries:** $retries / $MAX_RETRIES
+**Attempts:** $retries / $((MAX_RETRIES + 1)) (1 attempt + $MAX_RETRIES retries)
 **Date:** $(date -u +%Y-%m-%dT%H:%M:%SZ)
 **PRD:** $PRD_FILE
 
