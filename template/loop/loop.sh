@@ -10,6 +10,11 @@
 #   4. Review gate                               -> APPROVED/NEEDS CHANGES (blocking)
 #   All PASS  -> task DONE, next task (PRD order)
 #   Any FAIL  -> repair loop (max_retries), then BLOCKED.md
+#
+# When all PRD tasks are DONE:
+#   - the next phase goal (phase_goals[] with planned=false) is planned into tasks (architect agent),
+#   - when no goal is left, one new phase goal may be proposed from docs/ (scope growth),
+#     up to config.max_phases in total.
 
 set -euo pipefail
 
@@ -50,6 +55,8 @@ load_config() {
     PRD_FILE=$(jq -r '.prd' "$CONFIG_FILE")
     VERIFY_CMD=$(jq -r '.verify_cmd' "$CONFIG_FILE")
     MAX_RETRIES=$(jq -r '.max_retries // 3' "$CONFIG_FILE")
+    MAX_PHASES=$(jq -r '.max_phases // 12' "$CONFIG_FILE")
+    MAX_TASKS=$(jq -r '.max_tasks_per_phase // 8' "$CONFIG_FILE")
     OPENCODE_BIN=$(jq -r '.opencode_bin // "opencode"' "$CONFIG_FILE")
     DEV_AGENT=$(jq -r '.agents.developer // "developer"' "$CONFIG_FILE")
     TESTER_AGENT=$(jq -r '.agents.tester // "tester"' "$CONFIG_FILE")
@@ -59,7 +66,7 @@ load_config() {
 
     [[ -f "$PRD_FILE" ]] || { fail "PRD not found: $PRD_FILE"; exit 1; }
     command -v "$OPENCODE_BIN" >/dev/null 2>&1 || { fail "OpenCode not found in PATH ($OPENCODE_BIN)"; exit 1; }
-    ALL_TASKS=$(jq -c '[.phases[].tasks[] | if type == "string" then {id: ., title: .} else {id: .id, title: (.title // .id)} end]' "$PRD_FILE")
+    refresh_tasks
 }
 
 init_config() {
@@ -79,6 +86,8 @@ init_config() {
   "rules": [],
   "forbidden_paths": [],
   "max_retries": 3,
+  "max_phases": 12,
+  "max_tasks_per_phase": 8,
   "opencode_bin": "opencode"
 }
 EOF
@@ -105,8 +114,16 @@ save_state() {
 # ---------------------------------------------------------------------------
 # Tasks from the PRD (phases[].tasks[]: an ID string or {id, title})
 # ---------------------------------------------------------------------------
+refresh_tasks() {
+    ALL_TASKS=$(jq -c '[.phases[].tasks[] | if type == "string" then {id: ., title: .} else {id: .id, title: (.title // .id)} end]' "$PRD_FILE")
+}
+
 task_title() {
     echo "$ALL_TASKS" | jq -r --arg id "$1" '.[] | select(.id == $id) | .title'
+}
+
+task_acceptance() {
+    jq -r --arg id "$1" '.phases[].tasks[] | select(type == "object" and .id == $id) | .acceptance[]? | "- " + .' "$PRD_FILE"
 }
 
 # First task from the PRD (phase order) not in completed; "DONE" when none is left.
@@ -115,6 +132,92 @@ get_next_task() {
     completed=$(echo "$1" | jq -c '.completed // []')
     jq -rn --argjson done "$completed" --argjson all "$ALL_TASKS" \
         '([$all[].id] - $done) | .[0] // "DONE"'
+}
+
+# ---------------------------------------------------------------------------
+# Planning: phase goals -> tasks, and scope growth
+# ---------------------------------------------------------------------------
+next_unplanned_phase() {
+    jq -r '[.phase_goals[]? | select(.planned | not)][0].phase // empty' "$PRD_FILE"
+}
+
+# Returns the JSON object from the first ```json fenced block of the agent output.
+extract_json_block() {
+    printf '%s\n' "$1" | awk '/^```json[[:space:]]*$/{f=1;next} /^```[[:space:]]*$/{if(f){f=0;exit}} f'
+}
+
+run_planner() {
+    "$OPENCODE_BIN" run --agent "$REVIEWER_AGENT" --auto "$1" || true
+}
+
+validate_plan() {
+    local phase="$1" json="$2"
+    echo "$json" | jq -e --arg p "$phase" --argjson max "$MAX_TASKS" '
+        (.tasks | type == "array") and (.tasks | length >= 1) and (.tasks | length <= $max)
+        and all(.tasks[]; (.id | type == "string" and test("^T" + $p + "\\.[0-9]+$"))
+            and ((.title // "") | length > 0)
+            and ((.acceptance // []) | length >= 2))
+        and (([.tasks[].id] | unique | length) == (.tasks | length))
+    ' >/dev/null
+}
+
+apply_plan() {
+    local phase="$1" json="$2" name tasks
+    name=$(jq -r --argjson p "$phase" '.phase_goals[] | select(.phase == $p) | .name' "$PRD_FILE")
+    tasks=$(echo "$json" | jq -c '.tasks')
+    jq --argjson p "$phase" --arg name "$name" --argjson tasks "$tasks" '
+        .phases += [{"phase": $p, "name": $name, "week": $p, "tasks": $tasks}]
+        | .phase_goals = [.phase_goals[] | if .phase == $p then .planned = true else . end]
+    ' "$PRD_FILE" > "$PRD_FILE.tmp" && mv "$PRD_FILE.tmp" "$PRD_FILE"
+}
+
+plan_phase() {
+    local phase="$1" goal source existing prompt out json attempt
+    goal=$(jq -r --argjson p "$phase" '.phase_goals[] | select(.phase == $p) | .goal' "$PRD_FILE")
+    source=$(jq -r --argjson p "$phase" '.phase_goals[] | select(.phase == $p) | .source' "$PRD_FILE")
+    existing=$(jq -r '[.phases[].tasks[] | if type == "string" then . else .id end] | join(", ")' "$PRD_FILE")
+    prompt="Zaplanuj zadania dla fazy $phase projektu $PROJECT_NAME ($ENGINE). Cel fazy: $goal. Źródło designu: $source (przeczytaj te pliki w docs/). Istniejące zadania, nie powtarzaj ich: $existing. \
+Zwróć od 1 do $MAX_TASKS zadań. Każde zadanie musi być sprawdzalne testem headless (test w res://tests/) i mieć id w formacie T$phase.N, tytuł oraz co najmniej 2 kryteria akceptacji. \
+Odpowiedz wyłącznie blokiem \`\`\`json w postaci {\"tasks\":[{\"id\":\"T$phase.1\",\"title\":\"...\",\"acceptance\":[\"...\",\"...\"]}]} bez innego tekstu poza blokiem."
+    for attempt in 1 2; do
+        log "Planowanie fazy $phase (próba $attempt): $goal"
+        out=$(run_planner "$prompt")
+        json=$(extract_json_block "$out")
+        if [[ -n "$json" ]] && validate_plan "$phase" "$json"; then
+            apply_plan "$phase" "$json"
+            pass "Faza $phase zaplanowana: $(echo "$json" | jq -r '.tasks | length') zadań"
+            return 0
+        fi
+        warn "Plan fazy $phase nieprawidłowy (próba $attempt)"
+    done
+    return 1
+}
+
+# Proposes one new phase goal from docs/ when every planned phase is done.
+# Returns 0 if a goal was added, 2 if the limit is reached or nothing valid was proposed.
+expand_scope() {
+    local count existing_goals prompt out json next_phase
+    count=$(jq '.phase_goals | length' "$PRD_FILE")
+    if (( count >= MAX_PHASES )); then
+        log "Zakres osiągnął limit max_phases=$MAX_PHASES. Koniec planowania."
+        return 2
+    fi
+    existing_goals=$(jq -r '[.phase_goals[].name] | join("; ")' "$PRD_FILE")
+    prompt="Wszystkie zaplanowane fazy projektu $PROJECT_NAME są zakończone. Przeczytaj docs/README.md i dokumenty w docs/. Zaproponuj JEDEN kolejny cel rozwoju gry zgodny z designem, który nie dubluje istniejących celów: $existing_goals. \
+Odpowiedz wyłącznie blokiem \`\`\`json w postaci {\"name\":\"...\",\"goal\":\"...\",\"source\":\"docs/...\"}."
+    log "Rozszerzanie zakresu: propozycja kolejnego celu fazy"
+    out=$(run_planner "$prompt")
+    json=$(extract_json_block "$out")
+    if [[ -z "$json" ]] || ! echo "$json" | jq -e '(.name // "" | length > 0) and (.goal // "" | length > 0) and ((.source // "") | startswith("docs/"))' >/dev/null; then
+        warn "Nie udało się zaproponować poprawnego celu fazy. Koniec planowania."
+        return 2
+    fi
+    next_phase=$(jq '[.phase_goals[].phase] | max + 1' "$PRD_FILE")
+    jq --argjson p "$next_phase" --argjson g "$json" '
+        .phase_goals += [{"phase": $p, "name": $g.name, "goal": $g.goal, "source": $g.source, "planned": false}]
+    ' "$PRD_FILE" > "$PRD_FILE.tmp" && mv "$PRD_FILE.tmp" "$PRD_FILE"
+    pass "Dodano cel fazy $next_phase: $(echo "$json" | jq -r '.name')"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -130,6 +233,8 @@ run_developer() {
     log "Delegating to Developer (subagent $DEV_AGENT): $task_id — $desc"
     "$OPENCODE_BIN" run --agent "$DEV_AGENT" --auto \
         "Implement task $task_id ($desc) according to the acceptance criteria in the PRD ($PRD_FILE). \
+Acceptance criteria of THIS task only:
+$(task_acceptance "$task_id")
 Project: $PROJECT_NAME, stack: $ENGINE. \
 Rules to follow: ${RULES:-none beyond the task}. \
 FORBIDDEN: do not move, delete or overwrite files outside the scope of task $task_id; do not touch: $FORBIDDEN; do not delete directories. \
@@ -142,8 +247,9 @@ run_tester() {
     local task_id="$1"
     log "Tester gate (subagent $TESTER_AGENT): $task_id"
     "$OPENCODE_BIN" run --agent "$TESTER_AGENT" --auto \
-        "Map the acceptance criteria of task $task_id from PRD $PRD_FILE to the project's tests (judge only this task; files of later tasks are out of scope) \
-and to the result of '$VERIFY_CMD' saved in $CHECKS_LOG. Do not rerun the full verification if the logs are up to date. \
+        "Map the acceptance criteria of task $task_id from PRD $PRD_FILE to the project's tests \
+and to the result of '$VERIFY_CMD' saved in $CHECKS_LOG. Judge only this task; files of later tasks are out of scope. \
+Do not rerun the full verification if the logs are up to date. \
 At the end of your answer, give exactly one line: VERDICT: PASS or VERDICT: FAIL."
 }
 
@@ -195,19 +301,19 @@ finish_task() {
 }
 
 escalate() {
-    local task_id="$1" gate="$2" retries="$3"
-    fail "Maximum number of retries ($MAX_RETRIES) exceeded for $task_id (gate: $gate)"
+    local task_id="$1" gate="$2" attempts="$3"
+    fail "Attempts exhausted ($attempts / $((MAX_RETRIES + 1))) for $task_id (gate: $gate)"
     cat > BLOCKED.md <<EOF
 # BLOCKED — loop escalation
 
 **Project:** $PROJECT_NAME
 **Task:** $task_id — $(task_title "$task_id")
 **Gate:** $gate
-**Attempts:** $retries / $((MAX_RETRIES + 1)) (1 attempt + $MAX_RETRIES retries)
+**Attempts:** $attempts / $((MAX_RETRIES + 1)) (1 attempt + $MAX_RETRIES retries)
 **Date:** $(date -u +%Y-%m-%dT%H:%M:%SZ)
 **PRD:** $PRD_FILE
 
-The task does not pass the $gate gate after $MAX_RETRIES attempts.
+The task does not pass the $gate gate after its attempts.
 Human intervention required: analyse the logs, fix the code and run again:
   loop/loop.sh start
 EOF
@@ -255,9 +361,27 @@ main() {
 
     local state task
     state=$(load_state)
-    task=$(get_next_task "$state")
 
-    while [[ "$task" != "DONE" ]]; do
+    while true; do
+        refresh_tasks
+        task=$(get_next_task "$state")
+
+        if [[ "$task" == "DONE" ]]; then
+            local phase
+            phase=$(next_unplanned_phase)
+            if [[ -n "$phase" ]]; then
+                if ! plan_phase "$phase"; then
+                    escalate "PHASE-$phase" "Planning" "2"
+                    return 1
+                fi
+                continue
+            fi
+            if expand_scope; then
+                continue
+            fi
+            break
+        fi
+
         local desc
         desc=$(task_title "$task")
         log "Current task: $task — $desc"
@@ -270,7 +394,7 @@ main() {
             if ! run_scripted_checks "$task"; then
                 fail "Scripted verification failed for $task"
                 retries=$((retries + 1))
-                if (( retries > MAX_RETRIES )); then escalate "$task" "Script" "$retries"; return 1; fi
+                if (( retries > MAX_RETRIES )); then escalate "$task" "Script" "$((retries))"; return 1; fi
                 warn "Repair loop retry $retries/$MAX_RETRIES for $task"
                 continue
             fi
@@ -279,7 +403,7 @@ main() {
             test_result=$(run_tester "$task") || true
             if ! gate_ok "$test_result" "PASS" "Tester" "$task"; then
                 retries=$((retries + 1))
-                if (( retries > MAX_RETRIES )); then escalate "$task" "Tester" "$retries"; return 1; fi
+                if (( retries > MAX_RETRIES )); then escalate "$task" "Tester" "$((retries))"; return 1; fi
                 warn "Repair loop retry $retries/$MAX_RETRIES for $task"
                 continue
             fi
@@ -288,7 +412,7 @@ main() {
             review_result=$(run_review "$task") || true
             if ! gate_ok "$review_result" "APPROVED" "Review" "$task"; then
                 retries=$((retries + 1))
-                if (( retries > MAX_RETRIES )); then escalate "$task" "Review" "$retries"; return 1; fi
+                if (( retries > MAX_RETRIES )); then escalate "$task" "Review" "$((retries))"; return 1; fi
                 warn "Repair loop retry $retries/$MAX_RETRIES for $task"
                 continue
             fi
@@ -300,10 +424,9 @@ main() {
         state=$(finish_task "$state" "$task")
         save_state "$state"
         rm -f "$FEEDBACK_FILE"
-        task=$(get_next_task "$state")
     done
 
-    pass "All PRD tasks completed — success."
+    pass "All PRD tasks and planned phases completed."
 }
 
 main "$@"
